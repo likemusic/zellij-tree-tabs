@@ -1535,8 +1535,15 @@ impl State {
     /// panes of that tab, to jump to the one that asks.
     fn favorite_rows<'a>(&self, tabs: impl Iterator<Item = &'a TabItem> + Clone) -> Vec<Row> {
         let mut rows = Vec::new();
+        // two keys can name one pane: a `p:<id>` favorite whose pane got a
+        // marker in a restored session, next to an old `m:<marker>` favorite
+        // of the same Claude session — listed once
+        let mut seen = BTreeSet::new();
         for key in &self.favorites {
             let Some(id) = self.favorite_pane(key) else { continue };
+            if !seen.insert(id) {
+                continue;
+            }
             let Some(pos) = self.pane_tab.get(&id).copied() else { continue };
             let Some(it) = tabs.clone().find(|t| t.position == pos) else { continue };
             let panes = self.tab_panes.get(&pos).map(Vec::as_slice).unwrap_or(&[]);
@@ -5514,6 +5521,10 @@ mod tests {
         // unfolded: wsa's other pane is under it
         s.fold_favorite(1, false);
         assert_eq!(ids(&s), [(1, true, Some(false)), (2, false, None), (3, true, None)]);
+        // a second key of the same pane (its id next to its marker) adds no row
+        s.favorites.push("p:1".into());
+        assert_eq!(ids(&s), [(1, true, Some(false)), (2, false, None), (3, true, None)]);
+        s.favorites.pop();
         let rows = s.favorite_rows(tabs.iter());
         // the favorite row counts the pane that waits
         assert!(matches!(&rows[0], Row::Pane { title, .. } if title.contains("?1")));
