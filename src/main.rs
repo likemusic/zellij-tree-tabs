@@ -125,7 +125,7 @@ fn parse_groups_file(s: &str) -> Vec<(String, String)> {
 /// One line in the Zellij log (`zellij.log`), prefixed `VTABS` so a watcher
 /// can follow clicks and hand-overs and tell when one went nowhere.
 macro_rules! vlog {
-    ($($arg:tt)*) => { eprintln!("VTABS {}", format!($($arg)*)) };
+    ($($arg:tt)*) => { if cfg!(feature = "verbose-log") { eprintln!("VTABS {}", format_args!($($arg)*)) } };
 }
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Attention {
@@ -892,7 +892,17 @@ struct State {
     frame_text: String,
     /// brain: every sidebar pane's (rows, cols), and the last frame sent to each
     screen_size: BTreeMap<u32, (usize, usize)>,
-    sent_frames: BTreeMap<u32, String>,
+    sent_frames: BTreeMap<u32, (String, HitMap)>,
+    screen_tops: BTreeMap<u32, usize>,
+    // Cross-tab click: keep the target at the same physical line if the destination allows it.
+    click_anchor: Option<(usize, String, usize)>,
+    click_seq: u32,
+    trace_frame: Option<(u64, Option<usize>)>,
+    trace_render: Option<u64>,
+    poll_cursor: Option<(u32, u8)>,
+    polled_cwds: BTreeMap<u32, Option<String>>,
+    incoming_hits: HitMap,
+    painted_hits: HitMap,
     /// brain: ids of tabs that have had a terminal, and those found empty since
     /// (closed on the next timer tick unless a terminal shows up)
     tabs_with_terminal: BTreeSet<usize>,
@@ -1083,6 +1093,37 @@ enum Row {
     Worktree { path: String, label: String, depth: usize },
 }
 
+// Wire keys are screen line numbers. Values identify rows, never their mutable list indices.
+fn click_stage(id: u64, stage: &str) {
+    let micros = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_micros();
+    eprintln!("VTABS_CLICK id={id} stage={stage} us={micros}");
+}
+
+type HitMap = BTreeMap<String, String>;
+
+impl State {
+    fn hit_keys<'a>(&'a self, rows: &'a [Row]) -> impl Iterator<Item = String> + 'a {
+        let mut section = "";
+        let mut favorite = None;
+        rows.iter().map(move |row| match row {
+            Row::Group { name, .. } => {
+                section = name;
+                favorite = None;
+                format!("g:{name}")
+            }
+            Row::Tab { position, .. } => {
+                let id = self.tabs.iter().find(|t| t.position == *position).map(|t| t.tab_id);
+                format!("t:{id:?}")
+            }
+            Row::Pane { id, fav, .. } => {
+                if *fav { favorite = Some(*id); }
+                format!("p:{id}:{favorite:?}:{section}")
+            }
+            Row::Worktree { path, .. } => format!("w:{path}"),
+        })
+    }
+}
+
 impl State {
     /// Group path (`/`-joined) and label from a tab name: everything before the
     /// last separator is the group, nested at each separator (`a:b:label` is
@@ -1204,6 +1245,8 @@ impl State {
             return false;
         }
         vlog!("session my_id={} role={:?} {:?} -> {:?}", self.my_id, self.role, self.session, name);
+        self.polled_cwds.clear();
+        self.poll_cursor = None;
         self.session = name;
         self.load_state();
         self.load_cwds();
@@ -1239,6 +1282,13 @@ impl State {
     /// Groups in display order (the tree, depth first), each with its own tabs
     /// in display order; groups holding only subgroups are left out.
     fn grouped_items(&self) -> Vec<(String, Vec<TabItem>)> {
+        let groups = self.group_map();
+        let names: Vec<_> = groups.keys().cloned().collect();
+        let mut groups = groups;
+        group_tree(&names, &self.display_group_order()).into_iter().filter_map(|n| Some((n.path.clone(), groups.remove(&n.path)?))).collect()
+    }
+
+    fn group_map(&self) -> BTreeMap<String, Vec<TabItem>> {
         let paths = self.tab_group_paths();
         let mut groups: BTreeMap<String, Vec<TabItem>> = BTreeMap::new();
         for t in &self.tabs {
@@ -1252,17 +1302,10 @@ impl State {
                 attention: self.pane_rollup(t.position).or(attention),
             });
         }
-        let names: Vec<String> = groups.keys().cloned().collect();
-        group_tree(&names, &self.display_group_order())
-            .into_iter()
-            .filter_map(|n| {
-                let mut items = groups.remove(&n.path)?;
-                if let Some(saved) = self.tab_order.get(&n.path) {
-                    sort_by_saved(&mut items, saved);
-                }
-                Some((n.path, items))
-            })
-            .collect()
+        for (path, items) in &mut groups {
+            if let Some(saved) = self.tab_order.get(path) { sort_by_saved(items, saved); }
+        }
+        groups
     }
 
     /// Tab state from its panes' marks (local change): a tab holding several
@@ -1359,7 +1402,7 @@ impl State {
         if self.status_view {
             return self.status_rows();
         }
-        let mut items: BTreeMap<String, Vec<TabItem>> = self.grouped_items().into_iter().collect();
+        let mut items = self.group_map();
         let names: Vec<String> = items.keys().cloned().collect();
         let mut rows = self.section_rows(items.values().flatten());
         self.fav_rows_n.set(rows.len());
@@ -1622,7 +1665,12 @@ impl State {
     /// Add the pane of the selected row (a tab row: its focused pane) to the
     /// favorites, or take it off.
     fn toggle_favorite(&mut self, idx: usize) -> bool {
-        let id = match self.build_rows().get(idx) {
+        let old = self.build_rows();
+        let selected_key = self.hit_keys(&old).nth(self.selected);
+        let (head, sep, _) = self.list_layout(self.my_rows, self.my_cols, old.len());
+        let top = self.screen_tops.get(&self.my_id).copied().unwrap_or(self.scroll_top);
+        let line = (self.selected >= head + top).then(|| self.selected - top + sep);
+        let id = match old.get(idx) {
             Some(Row::Pane { id, .. }) => *id,
             Some(Row::Tab { position, .. }) => {
                 let Some(ps) = self.tab_panes.get(position) else { return false };
@@ -1641,6 +1689,22 @@ impl State {
         }
         vlog!("favorite pane={} now={:?}", id, self.favorites);
         self.save_favorites();
+        let rows = self.build_rows();
+        let exact = selected_key.and_then(|key| self.hit_keys(&rows).position(|k| k == key));
+        // Если сама избранная строка исчезла, остаёмся у её соседей в верхнем блоке.
+        self.selected = exact.unwrap_or_else(|| {
+            let n = self.fav_rows_n.get();
+            if n > 0 && self.selected < head { self.selected.min(n - 1) }
+            else { self.selected.min(rows.len().saturating_sub(1)) }
+        });
+        let (head, sep, fit) = self.list_layout(self.my_rows, self.my_cols, rows.len());
+        if let (Some(_), Some(line)) = (exact, line) {
+            if self.selected >= head && fit > 0 {
+                let slot = line.saturating_sub(head + sep).min(fit - 1);
+                self.scroll_top = (self.selected - head).saturating_sub(slot).min(rows.len().saturating_sub(head + fit));
+                self.screen_tops.insert(self.my_id, self.scroll_top);
+            }
+        }
         true
     }
 
@@ -1679,6 +1743,7 @@ impl State {
     /// остальные (новые) — после них, в порядке раскладки.
     fn ordered_panes(&self, position: usize) -> Vec<(u32, String, bool)> {
         let mut panes = self.tab_panes.get(&position).cloned().unwrap_or_default();
+        if self.pane_order.is_empty() { return panes; }
         let rank = |id: u32| {
             let key = self.favorite_key(id);
             self.pane_order.iter().position(|k| *k == key).unwrap_or(usize::MAX)
@@ -2001,129 +2066,130 @@ impl State {
         }
     }
 
-    /// Re-read pane titles if this instance is the visible one; true if any changed.
-    fn refresh_titles(&mut self) -> bool {
-        if self.hidden {
-            return false;
-        }
-        let mut changed = false;
-        for panes in self.tab_panes.values_mut() {
-            for (id, title, _) in panes.iter_mut() {
-                if let Some(info) = get_pane_info(PaneId::Terminal(*id)) {
-                    let (raw, bell) = split_bell(&info.title);
-                    let t = pane_title(&mut self.last_titles, &mut self.titles_dirty, *id, raw, info.terminal_command.as_deref(), info.exited || info.is_held);
-                    if bell != self.pane_bell.contains(id) {
-                        if bell { self.pane_bell.insert(*id); } else { self.pane_bell.remove(id); }
-                        changed = true;
-                    }
-                    if *title != t {
-                        *title = t;
-                        changed = true;
-                    }
-                    let exited = (info.exited || info.is_held).then_some(info.exit_status);
-                    if self.pane_exited.get(id) != exited.as_ref() {
-                        match exited {
-                            Some(code) => self.pane_exited.insert(*id, code),
-                            None => self.pane_exited.remove(id),
-                        };
-                        changed = true;
+    // One metadata round trip in TOTAL per refresh, even on timeout. Advance before IPC.
+    // Stable (pane, kind) cursor, independent of tab ordering; PaneUpdate still supplies titles immediately.
+    fn poll_one(&mut self, mut probe: impl FnMut(&mut Self, usize, u32, u8) -> bool) -> bool {
+        if self.hidden { return false; }
+        let mut first = None;
+        let mut next = None;
+        for (&pos, ps) in &self.tab_panes {
+            for &(id, _, _) in ps {
+                for kind in 0..3 {
+                    if kind == 2 && self.pane_exited.contains_key(&id) { continue; }
+                    let item = (id, kind, pos);
+                    first = Some(first.map_or(item, |x| item.min(x)));
+                    if self.poll_cursor.is_none_or(|x| (id, kind) > x) {
+                        next = Some(next.map_or(item, |x| item.min(x)));
                     }
                 }
             }
         }
-        self.save_titles();
-        changed |= self.refresh_tab_cwds();
-        changed |= self.refresh_markers();
-        if self.wt_ticks == 0 {
-            self.list_worktrees();
+        let Some((id, kind, pos)) = next.or(first) else { return false };
+        self.poll_cursor = Some((id, kind));
+        probe(self, pos, id, kind)
+    }
+
+    fn poll_metadata(&mut self, pos: usize, id: u32, kind: u8) -> bool {
+        match kind {
+            0 => {
+                let Some(info) = get_pane_info(PaneId::Terminal(id)) else { return false };
+                let (raw, bell) = split_bell(&info.title);
+                let title = pane_title(&mut self.last_titles, &mut self.titles_dirty, id, raw, info.terminal_command.as_deref(), info.exited || info.is_held);
+                let bell_changed = if bell { self.pane_bell.insert(id) } else { self.pane_bell.remove(&id) };
+                let exited = (info.exited || info.is_held).then_some(info.exit_status);
+                let old = match exited { Some(code) => self.pane_exited.insert(id, code), None => self.pane_exited.remove(&id) };
+                let slot = self.tab_panes.get_mut(&pos).unwrap().iter_mut().find(|p| p.0 == id).unwrap();
+                let changed = slot.1 != title;
+                slot.1 = title;
+                self.save_titles();
+                changed || old != exited || bell_changed
+            }
+            1 => {
+                let cwd = get_pane_cwd(PaneId::Terminal(id)).ok().map(|p| p.to_string_lossy().into_owned());
+                // A failed sample must not discard the last known working directory.
+                if cwd.is_some() || !self.polled_cwds.contains_key(&id) { self.polled_cwds.insert(id, cwd); }
+                self.apply_tab_cwds(pos)
+            }
+            _ => {
+                let Ok(cmd) = get_pane_running_command(PaneId::Terminal(id)) else { return false };
+                if cmd.is_empty() { return false; }
+                self.apply_running_marker(id, zellij_marker(&cmd.join(" ")))
+            }
         }
+    }
+
+    /// Маркер — идентичность панели для избранного и порядка панелей.
+    /// Выход в shell (маркера нет) идентичность не стирает, а перезапуск беседы
+    /// с новым маркером (например, `claude --resume` вместо `fcc-claude`) переносит
+    /// на него сохранённые ключи: иначе строки переставляются в момент, когда
+    /// фоновая сверка дойдёт до этой панели.
+    fn apply_running_marker(&mut self, id: u32, m: Option<String>) -> bool {
+        self.running_marker.insert(id, m.clone());
+        let Some(new) = m else { return false };
+        let Some(old) = self.pane_marker.insert(id, new.clone()) else { return true };
+        if old == new { return false; }
+        let (from, to) = (format!("m:{}", old), format!("m:{}", new));
+        let rekey = |list: &mut Vec<String>| -> bool {
+            let Some(i) = list.iter().position(|k| *k == from) else { return false };
+            if list.contains(&to) { list.remove(i); } else { list[i] = to.clone(); }
+            true
+        };
+        if rekey(&mut self.favorites) { self.save_favorites(); }
+        if rekey(&mut self.pane_order) { self.save_pane_order(); }
+        true
+    }
+
+    fn refresh_titles(&mut self) -> bool {
+        if self.hidden { return false; }
+        let changed = self.poll_one(State::poll_metadata);
+        if self.wt_ticks == 0 { self.list_worktrees(); }
         self.wt_ticks = (self.wt_ticks + 1) % WORKTREE_TICKS;
         self.auto_name_tabs();
         changed
     }
 
-    /// The marker of each live pane from what runs in it now (local change).
-    /// Zellij keeps reporting the command a pane started with, also after it
-    /// was dropped to a shell where another Claude session runs (a restored
-    /// session, Esc at its Enter prompt): a favorite of the old session then
-    /// named this pane. True if any changed.
-    fn refresh_markers(&mut self) -> bool {
-        let live: Vec<u32> = self
-            .tab_panes
-            .values()
-            .flatten()
-            .map(|(id, _, _)| *id)
-            .filter(|id| !self.pane_exited.contains_key(id))
-            .collect();
-        let mut changed = false;
-        for id in live {
-            let Ok(cmd) = get_pane_running_command(PaneId::Terminal(id)) else { continue };
-            if cmd.is_empty() {
-                continue;
-            }
-            let m = zellij_marker(&cmd.join(" "));
-            if self.pane_marker.get(&id) != m.as_ref() {
-                vlog!("marker pane={} {:?} -> {:?} running={:?}", id, self.pane_marker.get(&id), m, cmd);
-                match &m {
-                    Some(m) => self.pane_marker.insert(id, m.clone()),
-                    None => self.pane_marker.remove(&id),
-                };
-                changed = true;
-            }
-            self.running_marker.insert(id, m);
-        }
-        changed
-    }
-
-    /// Working directory of each tab (for `dirgroup_N`): its first pane that
-    /// reports one — a held pane of a restored session may not. True if any
-    /// changed. Skipped without rules: one host call per tab every refresh.
-    fn refresh_tab_cwds(&mut self) -> bool {
+    fn apply_tab_cwds(&mut self, pos: usize) -> bool {
+        let position = &pos;
+        let panes = &self.tab_panes[position];
+        if panes.iter().any(|p| !self.polled_cwds.contains_key(&p.0)) { return false; }
+        let cwds: Vec<_> = panes.iter().filter_map(|p| self.polled_cwds[&p.0].clone()).collect();
         let mut changed = false;
         let mut cwds_dirty = false;
-        for (position, panes) in &self.tab_panes.clone() {
-            // the first pane in a project a `dirgroup` rule knows (local change):
-            // a shell left in ~ ahead of it used to put the tab in General
-            let cwds: Vec<String> = panes
-                .iter()
-                .filter_map(|(id, _, _)| get_pane_cwd(PaneId::Terminal(*id)).ok().map(|p| p.to_string_lossy().into_owned()))
-                .collect();
-            let name = self.tabs.iter().find(|t| t.position == *position).map(|t| parse_attention(&t.name).1.to_string());
-            // in a project now: remembered; else the remembered one, then any.
-            // The pane in the narrowest group wins: a tab in the shared develop
-            // checkout and in a rosatom worktree belongs to rosatom
-            let group = |c: &str| dir_group_path(&self.dir_groups, c).map(|(g, _)| g);
-            let mut best: Option<(&String, Vec<String>)> = None;
-            for c in &cwds {
-                if let Some(g) = group(c) {
-                    if best.as_ref().is_none_or(|(_, bg)| g.len() > bg.len()) {
-                        best = Some((c, g));
-                    }
+        let name = self.tabs.iter().find(|t| t.position == *position).map(|t| parse_attention(&t.name).1.to_string());
+        // in a project now: remembered; else the remembered one, then any.
+        // The pane in the narrowest group wins: a tab in the shared develop
+        // checkout and in a rosatom worktree belongs to rosatom
+        let group = |c: &str| dir_group_path(&self.dir_groups, c).map(|(g, _)| g);
+        let mut best: Option<(&String, Vec<String>)> = None;
+        for c in &cwds {
+            if let Some(g) = group(c) {
+                if best.as_ref().is_none_or(|(_, bg)| g.len() > bg.len()) {
+                    best = Some((c, g));
                 }
             }
-            // a remembered narrower group under it stays: its panes may be stopped
-            let kept = name
-                .as_ref()
-                .and_then(|n| self.cwd_by_name.get(n))
-                .filter(|r| match (&best, group(r)) {
-                    (Some((_, bg)), Some(rg)) => rg.len() > bg.len() && rg.starts_with(bg),
-                    _ => false,
-                })
-                .cloned();
-            let live = kept.or(best.map(|(c, _)| c.clone()));
-            if let (Some(c), Some(n)) = (&live, &name) {
-                if self.cwd_by_name.get(n) != Some(c) {
-                    self.cwd_by_name.insert(n.clone(), c.clone());
-                    cwds_dirty = true;
-                }
+        }
+        // a remembered narrower group under it stays: its panes may be stopped
+        let kept = name
+            .as_ref()
+            .and_then(|n| self.cwd_by_name.get(n))
+            .filter(|r| match (&best, group(r)) {
+                (Some((_, bg)), Some(rg)) => rg.len() > bg.len() && rg.starts_with(bg),
+                _ => false,
+            })
+            .cloned();
+        let live = kept.or(best.map(|(c, _)| c.clone()));
+        if let (Some(c), Some(n)) = (&live, &name) {
+            if self.cwd_by_name.get(n) != Some(c) {
+                self.cwd_by_name.insert(n.clone(), c.clone());
+                cwds_dirty = true;
             }
-            let cwd = live.or_else(|| name.as_ref().and_then(|n| self.cwd_by_name.get(n).cloned())).or(cwds.first().cloned());
-            if let Some(cwd) = cwd {
-                if self.tab_cwd.get(position) != Some(&cwd) {
-                    vlog!("tab cwd my_id={} tab={} cwd={} group={:?}", self.my_id, position, cwd, dir_group_path(&self.dir_groups, &cwd));
-                    self.tab_cwd.insert(*position, cwd);
-                    changed = true;
-                }
+        }
+        let cwd = live.or_else(|| name.as_ref().and_then(|n| self.cwd_by_name.get(n).cloned())).or(cwds.first().cloned());
+        if let Some(cwd) = cwd {
+            if self.tab_cwd.get(position) != Some(&cwd) {
+                vlog!("tab cwd my_id={} tab={} cwd={} group={:?}", self.my_id, position, cwd, dir_group_path(&self.dir_groups, &cwd));
+                self.tab_cwd.insert(*position, cwd);
+                changed = true;
             }
         }
         if cwds_dirty {
@@ -2465,6 +2531,8 @@ impl State {
         let c = self.pane_unread.remove(&id);
         self.pane_exited.remove(&id);
         self.pane_marker.remove(&id);
+        self.polled_cwds.remove(&id);
+        self.running_marker.remove(&id);
         self.pane_session.remove(&id);
         if self.last_titles.remove(&id).is_some() {
             self.titles_dirty = true;
@@ -3569,7 +3637,11 @@ impl State {
     /// Общая геометрия отрисовки и hit-test: если закреплённые секции не
     /// помещаются вместе с деревом, прокручиваем весь список, не выталкивая шапку.
     fn list_layout(&self, rows: usize, cols: usize, len: usize) -> (usize, usize, usize) {
-        let header = self.summary_lines(cols).len().max(TOP_PAD);
+        self.list_layout_with_header(rows, cols, len, self.summary_lines(cols).len())
+    }
+
+    fn list_layout_with_header(&self, rows: usize, cols: usize, len: usize, header: usize) -> (usize, usize, usize) {
+        let header = header.max(TOP_PAD);
         // компактный вид — по фактической ширине, а не по режиму «свёрнуто»
         let narrow = cols < COMPACT_COLS;
         let footer = match (&self.moving, self.key_hints()) {
@@ -3607,36 +3679,43 @@ impl State {
     }
 
     fn handle_mouse(&mut self, mouse: Mouse) -> bool {
+        self.mouse_at(mouse, None)
+    }
+
+    fn click_target(&mut self, rows: &[Row], idx: usize, line: isize, painted: Option<(&str, usize)>) {
+        let destination = match &rows[idx] {
+            Row::Tab { position, .. } => Some(*position),
+            Row::Pane { id, .. } => self.pane_tab.get(id).copied(),
+            _ => None,
+        };
+        if destination != self.my_tab {
+            if let (Some((key, _)), Some(tab)) = (painted, self.tabs.iter().find(|t| Some(t.position) == destination)) {
+                self.click_anchor = Some((tab.tab_id, key.to_owned(), line as usize));
+            }
+        }
+        self.click_row(rows, idx);
+    }
+
+    fn mouse_at(&mut self, mouse: Mouse, painted: Option<(&str, usize)>) -> bool {
         if self.renaming.take().is_some() {
             self.rename_back = 0;
             return true; // any mouse action cancels an in-progress rename
         }
-        let len = self.build_rows().len();
-        if len == 0 {
-            return false;
-        }
+        let rows = self.build_rows();
+        if rows.is_empty() { return false; }
+        let cols = painted.map_or(self.my_cols, |(_, cols)| cols);
+        let index = |r| match painted {
+            Some((key, _)) => self.hit_keys(&rows).position(|k| k == key),
+            None => self.row_at(r, rows.len()),
+        };
         match mouse {
-            Mouse::RightClick(row, _) => match self.row_at(row, len) {
+            Mouse::RightClick(row, _) => match index(row) {
                 Some(idx) => self.toggle_favorite(idx),
                 None => false,
             },
             Mouse::LeftClick(row, col) => {
-                // diagnostics: what the clicked screen was last sent, and its line under the click
-                if let Some(frame) = self.sent_frames.get(&self.my_id) {
-                    let lines: Vec<String> = frame.split("\r\n").map(strip_ansi).collect();
-                    vlog!(
-                        "click-debug screen={} row={} lines={} size={:?} fav={} at={:?}",
-                        self.my_id,
-                        row,
-                        lines.len(),
-                        self.screen_size.get(&self.my_id),
-                        self.fav_rows_n.get(),
-                        lines.get(row.max(0) as usize)
-                    );
-                    let _ = std::fs::write("/cache/vtabs-click-frame", lines.join("\n"));
-                }
-                let Some(idx) = self.row_at(row, len) else { return false };
-                let rows = self.build_rows();
+                let Some(idx) = index(row) else { return false };
+                self.click_anchor = None;
                 if let Row::Group { name, depth, .. } = &rows[idx] {
                     vlog!("group click my_id={} my_tab={:?} row={} col={} group={} keys_on={}", self.my_id, self.my_tab, idx, col, name, self.keys_on);
                     let depth = *depth;
@@ -3644,7 +3723,7 @@ impl State {
                     // selects, and takes the keys so ←/→ and Enter act on it
                     self.selected = idx;
                     // в компактном виде ▶/▼ стоит в первой колонке, без отступа
-                    let compact = self.my_cols < COMPACT_COLS;
+                    let compact = cols < COMPACT_COLS;
                     if col == LEFT_PAD + 2 * depth && !compact || compact && col <= 1 {
                         self.activate(idx);
                     } else if !self.keys_on {
@@ -3655,30 +3734,30 @@ impl State {
                     let _ = (position, attention, unread);
                     let mark = LEFT_PAD + 2 * depth + 2;
                     // в компактном виде маркера свёртки нет: клик по строке переключает вкладку
-                    if self.my_cols >= COMPACT_COLS && (col == mark || col == mark + 1 && self.width_saved.is_none()) {
+                    if cols >= COMPACT_COLS && (col == mark || col == mark + 1 && self.width_saved.is_none()) {
                         let key = tab_fold_key(label);
                         self.set_folded(&key, !folded);
                     } else {
-                        self.click_row(&rows, idx);
+                        self.click_target(&rows, idx, row, painted);
                     }
                 } else if let Row::Pane { fav: true, fav_fold: Some(folded), id, .. } = &rows[idx] {
                     // the ▸/▾ before the ★ folds the favorite's other panes
-                    if self.my_cols >= COMPACT_COLS && (col == LEFT_PAD + 2 || col == LEFT_PAD + 3) {
+                    if cols >= COMPACT_COLS && (col == LEFT_PAD + 2 || col == LEFT_PAD + 3) {
                         self.fold_favorite(*id, !folded);
                     } else {
-                        self.click_row(&rows, idx);
+                        self.click_target(&rows, idx, row, painted);
                     }
                 } else {
-                    self.click_row(&rows, idx);
+                    self.click_target(&rows, idx, row, painted);
                 }
                 true
             }
             Mouse::ScrollUp(_) => {
-                self.selected = Self::step(&self.build_rows(), self.selected, false);
+                self.selected = Self::step(&rows, self.selected, false);
                 true
             }
             Mouse::ScrollDown(_) => {
-                self.selected = Self::step(&self.build_rows(), self.selected, true);
+                self.selected = Self::step(&rows, self.selected, true);
                 true
             }
             _ => false,
@@ -3927,6 +4006,8 @@ impl State {
                         .filter(|p| is_sidebar(p) && p.id != self.self_id)
                         .map(|p| (p.id, (p.pane_rows, p.pane_columns)))
                         .collect();
+                    self.screen_tops.retain(|id, _| self.screen_size.contains_key(id));
+                    self.sent_frames.retain(|id, _| self.screen_size.contains_key(id));
                     self.close_emptied_tabs(&manifest);
                     if let Some(active) = self.tabs.iter().find(|t| t.active).map(|t| t.position) {
                         if let Some(p) = manifest.panes.get(&active).and_then(|ps| ps.iter().find(|p| is_sidebar(p) && p.id != self.self_id)) {
@@ -4536,12 +4617,33 @@ impl State {
     /// Brain: send screen `to` its frame, unless it has it already.
     fn push_frame(&mut self, to: u32) {
         let Some(&(rows, cols)) = self.screen_size.get(&to) else { return };
-        let text = self.frame(rows, cols);
-        if self.sent_frames.get(&to) == Some(&text) {
-            return;
+        let (text, mut hits) = self.screen_frame(to, rows, cols);
+        let trace = self.trace_frame.filter(|(_, target)| to == self.my_id && target.is_none_or(|id| self.tabs.iter().any(|t| t.active && t.tab_id == id))).map(|(id, _)| id);
+        if trace.is_none() && self.sent_frames.get(&to).is_some_and(|(t, h)| t == &text && h == &hits) { return; }
+        self.sent_frames.insert(to, (text.clone(), hits.clone()));
+        if let Some(id) = trace {
+            self.trace_frame = None;
+            hits.insert("click-id".into(), id.to_string());
+            click_stage(id, "frame-send");
         }
-        self.sent_frames.insert(to, text.clone());
-        pipe_message_to_plugin(MessageToPlugin::new("vtabs-frame").with_destination_plugin_id(to).with_payload(text));
+        pipe_message_to_plugin(MessageToPlugin::new("vtabs-frame").with_destination_plugin_id(to).with_payload(text).with_args(hits));
+    }
+
+    fn screen_frame(&mut self, to: u32, rows: usize, cols: usize) -> (String, HitMap) {
+        self.scroll_top = self.screen_tops.get(&to).copied().unwrap_or(0);
+        if to == self.my_id && self.click_anchor.as_ref().is_some_and(|(id, _, _)| self.tabs.iter().any(|t| t.active && t.tab_id == *id)) {
+            let (_, key, line) = self.click_anchor.take().unwrap();
+            let visible = self.build_rows();
+            let (head, sep, fit) = self.list_layout(rows, cols, visible.len());
+            let first = self.summary_lines(cols).len() + head + sep;
+            if self.hit_keys(&visible).nth(self.selected).as_ref() == Some(&key) && self.selected >= head && fit > 0 {
+                self.scroll_top = (self.selected - head).saturating_sub(line.saturating_sub(first).min(fit - 1));
+            }
+        }
+        let mut hits = HitMap::new();
+        let text = self.draw_frame(rows, cols, Some(&mut hits));
+        self.screen_tops.insert(to, self.scroll_top);
+        (text, hits)
     }
 
     fn to_brain(&self, name: &str, payload: String) {
@@ -4582,7 +4684,18 @@ impl State {
                     if !m.starts_with('U') && !m.starts_with('D') {
                         vlog!("screen mouse my_id={} {}", self.self_id, m);
                     }
-                    self.to_brain("vtabs-mouse", m);
+                    if let Some(brain) = self.brain_id {
+                        let mut args = BTreeMap::new();
+                        if let Mouse::LeftClick(r, _) | Mouse::RightClick(r, _) = mouse {
+                            self.click_seq = self.click_seq.wrapping_add(1);
+                            let id = (u64::from(self.self_id) << 32) | u64::from(self.click_seq);
+                            args.insert("click-id".into(), id.to_string());
+                            click_stage(id, "screen-input");
+                            if let Some(key) = self.painted_hits.get(&r.to_string()) { args.insert("key".into(), key.clone()); }
+                            if let Some(cols) = self.painted_hits.get("cols") { args.insert("cols".into(), cols.clone()); }
+                        }
+                        pipe_message_to_plugin(MessageToPlugin::new("vtabs-mouse").with_destination_plugin_id(brain).with_payload(m).with_args(args));
+                    }
                 }
             }
             Event::Visible(visible) => {
@@ -4604,7 +4717,7 @@ impl State {
         };
         let payload = msg.payload.clone().unwrap_or_default();
         // a screen's mouse or key: logged as such, with what it was
-        self.sel_cause = format!("pipe {} {}", msg.name, payload);
+        self.sel_cause = format!("pipe {}", msg.name);
         match msg.name.as_str() {
             "vtabs-hello" | "vtabs-shown" => {
                 let Some(id) = from else { return false };
@@ -4630,7 +4743,16 @@ impl State {
             }
             "vtabs-mouse" => {
                 if let Some(m) = decode_mouse(&payload) {
-                    self.handle_mouse(m);
+                    let trace = msg.args.get("click-id").and_then(|v| v.parse::<u64>().ok()).filter(|id| from == Some((id >> 32) as u32) && matches!(m, Mouse::LeftClick(..) | Mouse::RightClick(..)));
+                    if let Some(id) = trace { click_stage(id, "brain-input"); }
+                    if from != Some(self.my_id) { if let Some(id) = trace { click_stage(id, "inactive"); } return false; }
+                    if matches!(m, Mouse::LeftClick(..) | Mouse::RightClick(..)) {
+                        let key = msg.args.get("key").map(String::as_str).unwrap_or("");
+                        let cols = msg.args.get("cols").and_then(|v| v.parse().ok()).unwrap_or(0);
+                        self.click_anchor = None;
+                        self.mouse_at(m, Some((key, cols)));
+                        self.trace_frame = trace.map(|id| { click_stage(id, "handled"); (id, self.click_anchor.as_ref().map(|a| a.0)) });
+                    } else { self.handle_mouse(m); }
                 }
                 self.push_frame(self.my_id);
             }
@@ -4674,6 +4796,11 @@ impl State {
             }
             "vtabs-frame" => {
                 if self.role == Role::Screen {
+                    self.incoming_hits = msg.args;
+                    if let Some(id) = self.incoming_hits.remove("click-id").and_then(|v| v.parse().ok()) {
+                        self.trace_render = Some(id);
+                        click_stage(id, "screen-frame");
+                    }
                     self.frame_text = msg.payload.unwrap_or_default();
                     return true;
                 }
@@ -4695,7 +4822,7 @@ impl State {
             // reloads only plugins in panes, not the background brain
             "vtabs-reload-brain" => {
                 if let (Role::Screen, false, Some(id)) = (self.role, self.hidden, self.brain_id) {
-                    vlog!("reload brain {} from screen {}", id, self.my_id);
+                    eprintln!("VTABS reload brain {} from screen {}", id, self.my_id);
                     reload_plugin_with_id(id);
                 }
                 return false;
@@ -4724,6 +4851,10 @@ impl State {
 
     /// The sidebar's text for a pane of `rows` x `cols`.
     fn frame(&mut self, rows: usize, cols: usize) -> String {
+        self.draw_frame(rows, cols, None)
+    }
+
+    fn draw_frame(&mut self, rows: usize, cols: usize, hits: Option<&mut HitMap>) -> String {
         if rows == 0 || cols == 0 {
             return String::new();
         }
@@ -4760,7 +4891,7 @@ impl State {
         // a list taller than the pane would scroll the pane's terminal and shift
         // every click by the overflow: draw only the window around the selection
         // Сводка закреплена всегда; секции избранного — только пока хватает места.
-        let (head, sep, fit) = self.list_layout(rows, cols, visible.len());
+        let (head, sep, fit) = self.list_layout_with_header(rows, cols, visible.len(), header);
         let sel = if self.selected >= head { self.selected - head } else { self.scroll_top };
         self.scroll_top = scroll_window(self.scroll_top, sel, visible.len() - head, fit.max(1));
         let top = self.scroll_top;
@@ -4772,6 +4903,14 @@ impl State {
             _ => None,
         };
         let shown = visible.iter().enumerate().take(head).chain(visible.iter().enumerate().skip(head + top).take(fit));
+        if let Some(hits) = hits {
+            hits.insert("cols".into(), cols.to_string());
+            let keys = self.hit_keys(&visible);
+            for (i, key) in keys.enumerate().take(head + top + fit).filter(|(i, _)| *i < head || *i >= head + top) {
+                let line = if i < head { header + i } else { header + sep + i - top };
+                hits.insert(line.to_string(), key);
+            }
+        }
         for (i, row) in shown {
             if sep > 0 && i == head + top {
                 let rule = if top > 0 { format!("── ↑{} ", top) } else { String::new() };
@@ -5002,8 +5141,9 @@ impl ZellijPlugin for State {
     fn render(&mut self, rows: usize, cols: usize) {
         // Кадр brain строится по размеру из PaneUpdate и при ресайзе приходит с опозданием:
         // старый, более широкий кадр иначе переносится терминалом и ломает колонку.
-        let out = if self.role == Role::Screen { clip_frame(&self.frame_text, rows, cols) } else { self.frame(rows, cols) };
+        let out = if self.role == Role::Screen { self.painted_hits.clone_from(&self.incoming_hits); clip_frame(&self.frame_text, rows, cols) } else { self.frame(rows, cols) };
         print!("{}", out);
+        if let Some(id) = self.trace_render.take() { click_stage(id, "screen-render"); }
     }
 }
 
@@ -5135,6 +5275,7 @@ fn row_desc(row: Option<&Row>) -> String {
     }
 }
 
+#[cfg(test)]
 fn strip_ansi(s: &str) -> String {
     let mut out = String::new();
     let mut chars = s.chars();
@@ -5483,6 +5624,31 @@ mod tests {
     }
 
     #[test]
+    fn relaunch_with_new_marker_keeps_favorite_and_order() {
+        let mut s = State {
+            tab_panes: [(0, vec![(1, "a".to_string(), true), (2, "b".to_string(), false), (3, "c".to_string(), false)])].into(),
+            pane_tab: [(1, 0), (2, 0), (3, 0)].into(),
+            pane_marker: [(2, "old".to_string())].into(),
+            ..Default::default()
+        };
+        s.favorites = vec!["m:old".into()];
+        s.pane_order = vec!["m:old".into(), "p:1".into(), "p:3".into()];
+        let order = |s: &State| s.ordered_panes(0).into_iter().map(|p| p.0).collect::<Vec<_>>();
+        assert_eq!(order(&s), [2, 1, 3]);
+        // Выход в shell: маркера нет, но панель остаётся той же.
+        assert!(!s.apply_running_marker(2, None));
+        assert!(s.is_favorite(2));
+        assert_eq!(order(&s), [2, 1, 3]);
+        // Новый запуск беседы с другим маркером.
+        assert!(s.apply_running_marker(2, Some("new".into())));
+        assert_eq!(s.favorites, ["m:new"]);
+        assert_eq!(s.pane_order[0], "m:new");
+        assert!(s.is_favorite(2));
+        assert_eq!(order(&s), [2, 1, 3]);
+        assert!(!s.apply_running_marker(2, Some("new".into())));
+    }
+
+    #[test]
     fn favorites_list_on_top_and_unfold_to_their_tabs_panes() {
         assert_eq!(
             zellij_marker("python3 h.py --wrapper w --marker abc -- claude --resume x").as_deref(),
@@ -5566,6 +5732,25 @@ mod tests {
         assert_eq!((at(&s, 2), at(&s, 3), at(&s, 4)), (Some(2), None, Some(5)));
         s.fav_rows_n.set(0);
         assert_eq!(at(&s, 0), Some(2));
+    }
+
+    #[test]
+    fn favorites_keep_selected_tab_and_screen_line() {
+        let mut s = State { my_rows: 14, my_cols: 28, ..Default::default() };
+        for p in 0..40 {
+            s.tabs.push(TabInfo { tab_id: p+100, position:p, name:format!("tab-{p:02}"), ..Default::default() });
+            s.tab_panes.insert(p,vec![(p as u32,format!("pane-{p}"),true)]);
+            s.pane_tab.insert(p as u32,p);
+        }
+        let locate = |s:&State, p| s.build_rows().iter().position(|r| matches!(r,Row::Tab {position,..} if *position == p)).unwrap();
+        s.selected = locate(&s,20);
+        s.scroll_top=s.selected-5;
+        for target in [20,20,19,19] {
+            let line = s.selected-s.scroll_top+s.list_layout(s.my_rows,s.my_cols,s.build_rows().len()).1;
+            assert!(s.toggle_favorite(locate(&s,target)));
+            assert_eq!(s.selected,locate(&s,20));
+            assert_eq!(s.selected-s.scroll_top+s.list_layout(s.my_rows,s.my_cols,s.build_rows().len()).1,line);
+        }
     }
 
     #[test]
@@ -5806,6 +5991,51 @@ mod tests {
                 }
             }
         }
+    }
+
+    fn click_fixture() -> State {
+        let mut s = summary_fixture();
+        s.tabs = (0..35).map(|p| TabInfo { tab_id: p + 100, position: p, name: format!("tab-{p:02}"), active: p == 15, ..Default::default() }).collect();
+        s.tab_panes.clear();
+        s.my_id = 7;
+        s
+    }
+
+    #[test]
+    fn cross_tab_click_keeps_painted_line_despite_different_scroll() {
+        let mut s = click_fixture();
+        let visible = s.build_rows();
+        s.selected = visible.iter().position(|r| matches!(r, Row::Tab {position: 15, ..})).unwrap();
+        s.screen_tops.insert(2, s.selected - 3);
+        let (source, old_hits) = s.screen_frame(2, 10, 40);
+        let key = s.hit_keys(&visible).nth(s.selected).unwrap();
+        let line = old_hits.iter().find(|(_, k)| **k == key).unwrap().0.clone();
+        let (_, other_hits) = s.screen_frame(7, 9, 40);
+        assert_ne!(other_hits.get(&line), Some(&key));
+        assert!(strip_ansi(source.split("\r\n").nth(line.parse().unwrap()).unwrap()).contains("tab-15"));
+        s.click_anchor = Some((115, key.clone(), line.parse().unwrap()));
+        let (dest, hits) = s.screen_frame(7, 9, 40);
+        assert_eq!(hits.get(&line), Some(&key));
+        assert!(strip_ansi(dest.split("\r\n").nth(line.parse().unwrap()).unwrap()).contains("tab-15"));
+        assert_eq!(s.screen_tops[&2], s.selected - 3);
+    }
+
+    #[test]
+    fn painted_target_survives_reorder_but_not_replacement_at_same_position() {
+        let mut s = click_fixture();
+        let (_, hits) = s.screen_frame(7, 10, 40);
+        assert!(!hits.contains_key("0")); // summary is not a target
+        let key = hits.values().find(|k| k.starts_with("t:")).unwrap();
+        let resolve = |s: &State| {
+            let rows = s.build_rows();
+            let idx = s.hit_keys(&rows).position(|k| &k == key)?;
+            match rows[idx] { Row::Tab { position, .. } => Some(position), _ => None }
+        };
+        let pos = resolve(&s).unwrap();
+        s.tabs[pos].position = 60;
+        assert_eq!(resolve(&s), Some(60));
+        s.tabs[pos].tab_id = 999;
+        assert_eq!(resolve(&s), None);
     }
 
     #[test]
@@ -6076,5 +6306,64 @@ mod tests {
         assert_eq!(visible_width(&out), 4); // 3 kept + …
         assert!(out.contains("\u{1b}[33m")); // escape preserved, not sliced
         assert_eq!(truncate_visible("abc", 5), "abc"); // no-op when it fits
+    }
+}
+
+#[cfg(test)]
+#[no_mangle]
+extern "C" fn host_run_plugin_command() { panic!("unexpected host IPC in native fixture"); }
+
+#[cfg(test)]
+mod latency {
+    use super::*;
+    fn fixture() -> State {
+        let mut s = State { role: Role::Brain, separator: ':', timer_running: true, my_rows: 40, my_cols: 28, my_tab: Some(12), selected: 36, ..Default::default() };
+        for p in 0..27 {
+            s.tabs.push(TabInfo { tab_id: p+100, position: p, name: format!("repo{}:branch{p}",p%7), active: p==12, ..Default::default() });
+            for id in (p*3..((p+1)*3).min(80)).map(|n| n as u32) {
+                s.tab_panes.entry(p).or_default().push((id,format!("shell {id}"),false)); s.pane_tab.insert(id,p);
+                if id%11==0 {s.pane_attention.insert(id,Attention::Working);}
+                if id%13==0 {let m=format!("session-{id}"); s.favorites.push(format!("m:{m}")); s.pane_marker.insert(id,m);}
+            }
+        } s
+    }
+    #[test]
+    fn one_probe_total_even_on_timeout_and_full_fair_cycle() {
+        let mut s = fixture();
+        s.pane_exited.insert(4, None);
+        let mut seen = BTreeSet::new();
+        for _ in 0..239 {
+            let mut n = 0;
+            s.poll_one(|_, _, id, kind| { n += 1; assert!(seen.insert((id, kind))); false });
+            assert_eq!(n, 1);
+        }
+        assert!(!seen.contains(&(4, 2)));
+        assert_eq!(seen.len(), 239);
+        s.hidden = true;
+        s.poll_one(|_,_,_,_| panic!("hidden poll"));
+    }
+
+    #[test]
+    fn incomplete_cwd_samples_do_not_regroup_tab() {
+        let mut s = fixture();
+        s.dir_groups = vec![("/repo/deep/**".into(), "repo/deep".into()), ("/repo/**".into(), "repo".into())];
+        s.tab_cwd.insert(0,"/remembered".into());
+        s.polled_cwds.insert(0,Some("/repo".into()));
+        assert!(!s.apply_tab_cwds(0));
+        assert_eq!(s.tab_cwd[&0], "/remembered");
+        s.polled_cwds.insert(1,Some("/repo/deep".into()));
+        s.polled_cwds.insert(2,None);
+        assert!(s.apply_tab_cwds(0));
+        assert_eq!(s.tab_cwd[&0], "/repo/deep");
+    }
+
+    #[test] #[ignore]
+    fn profile_27x80() {
+        fn measure(name:&str,mut f:impl FnMut()) { let mut times=Vec::new(); for _ in 0..21 { let t=std::time::Instant::now(); for _ in 0..50 {f();} times.push(t.elapsed().as_nanos()/50); } times.sort(); eprintln!("{name} ns/call p50={} p95={}",times[10],times[19]); }
+        let mut s=fixture(); let tabs=s.tabs.clone();
+        measure("screen_frame",||{std::hint::black_box(s.screen_frame(0,40,28));});
+        measure("keep_sel_noop",||s.keep_sel(|_|()));
+        measure("TabUpdate_inner",||{std::hint::black_box(s.update_inner(Event::TabUpdate(tabs.clone())));});
+        measure("brain_TabUpdate_frame_no_ipc",||{s.keep_sel(|s|s.update_inner(Event::TabUpdate(tabs.clone()))); std::hint::black_box(s.screen_frame(0,40,28));});
     }
 }

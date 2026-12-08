@@ -6,7 +6,11 @@ set -u
 s=${1:-work}
 mode=${2:-all}
 case "$mode" in all|--brain-only) ;; *) echo 'Usage: vtabs-reload [session] [--brain-only]' >&2; exit 2;; esac
-src=$(dirname "$0")/../target/wasm32-wasip1/release/zellij-vtabs.wasm
+src=${VTABS_WASM:-$(dirname "$0")/../target/wasm32-wasip1/release/zellij-vtabs.wasm}
+if [ "$mode" = all ] && [ ! -r "$src" ]; then
+  printf 'vtabs-reload: не найден WASM: %s\n' "$src" >&2
+  exit 1
+fi
 url="file:$HOME/.config/zellij/plugins/zellij-vtabs.wasm"
 # Снимок непрочитанных меток берём до reload, иначе восстановление их очистит.
 unread_file="$HOME/.cache/zellij/$url/plugin_cache/vtabs-unread-$s"
