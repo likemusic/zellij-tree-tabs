@@ -17,6 +17,8 @@
 #                       limit, overload, auth — and Stop never comes: needs the user)
 #   Notification     -> vtabs-work.sh notify
 #   SessionEnd       -> vtabs-work.sh end
+#   (claude-mod)     -> vtabs-work.sh interrupt   (local: Esc/Ctrl+C ends a turn with no
+#                       Stop hook; the mod in claude-mod/ reports it instead)
 #   PostToolUse      -> vtabs-work.sh tool   (local: relights the spinner once after a
 #                       Notification pause, e.g. an answered permission prompt)
 #
@@ -48,6 +50,8 @@ signal=$(
     subagent-stop)   subs=$((subs - 1)); [ "$subs" -lt 0 ] && subs=0
                      [ "$main" = 0 ] && [ "$subs" = 0 ] && skip=1 ;;
     stop)            main=0; paused=0 ;;
+    # Esc/Ctrl+C stops the turn and its subagents at once; no SubagentStop may follow
+    interrupt)       main=0; subs=0; paused=0 ;;
     # nothing runs after an API error, subagents included (same limit)
     fail)            main=0; subs=0; paused=1 ;;
     # Claude also notifies 60 s after a finished turn ("waiting for your input"):
@@ -70,7 +74,7 @@ signal=$(
   case "$event" in
     notify|fail) echo waiting ;;
     end)    echo clear-working ;;
-    stop)   if [ "$subs" -le 0 ]; then echo completed; else echo working; fi ;;
+    stop|interrupt) if [ "$subs" -le 0 ]; then echo completed; else echo working; fi ;;
     *)      echo working ;;
   esac
 )
@@ -78,7 +82,7 @@ signal=$(
 # Background work (local change): a watcher per pane shows the shell commands and
 # monitors Claude keeps running after the turn; a no-op when one already runs.
 case "$event" in
-  tool|stop|prompt) [ -z "$VTABS_WORK_DRYRUN" ] && [ -x "${0%/*}/vtabs-bg.sh" ] \
+  tool|stop|prompt|interrupt) [ -z "$VTABS_WORK_DRYRUN" ] && [ -x "${0%/*}/vtabs-bg.sh" ] \
                       && setsid "${0%/*}/vtabs-bg.sh" < /dev/null > /dev/null 2>&1 & ;;
 esac
 
@@ -98,6 +102,8 @@ case "$signal" in
   completed) sound="complete" ;;
   waiting)   sound="message-new-instant" ;;
 esac
+# whoever pressed Esc is looking at the pane: nothing to call them back for
+[ "$event" = interrupt ] && sound=""
 
 if [ -n "$VTABS_WORK_DRYRUN" ]; then
   echo "$signal ${sound:--}"

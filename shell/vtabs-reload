@@ -57,3 +57,9 @@ for f in /run/user/$(id -u)/zellij-vtabs/pane-$s-*; do
     *) timeout 5 zellij -s "$s" pipe --name "zellij-vtabs::read::$id" </dev/null ;;
   esac
 done
+# панели в меню выхода claude-zellij: перезагруженный плагин о них не знает
+for f in /run/user/$(id -u)/zellij-vtabs/ended-$s-*; do
+  id=${f##*-}; case $id in *[!0-9]*) continue;; esac
+  kill -0 "$(cat "$f" 2>/dev/null)" 2>/dev/null || continue
+  timeout 5 zellij -s "$s" pipe --name "zellij-vtabs::ended::$id" </dev/null
+done

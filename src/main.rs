@@ -94,6 +94,11 @@ printf '%s' "$t""#;
 /// Favorite panes, per session (local change): one key per line, `m:<marker>`
 /// for a claude-zellij pane (survives a restored session), else `p:<pane id>`.
 const FAVORITES_FILE_PREFIX: &str = "/cache/vtabs-fav-";
+/// Tabs the sidebar named after their only pane, per session (local change):
+/// `<tab id>\t<name>` per line. In memory only, the list was lost on a plugin
+/// reload and differed between instances; the tab then kept an old pane title
+/// as if it had been named by hand.
+const AUTO_NAMED_FILE_PREFIX: &str = "/cache/vtabs-autonamed-";
 /// Порядок панелей внутри вкладок в колонке: ключи панелей, как у избранного,
 /// по одному в строке. Только отображение — раскладку Zellij не меняет.
 const PANE_ORDER_FILE_PREFIX: &str = "/cache/vtabs-pane-order-";
@@ -249,9 +254,27 @@ fn basename(path: &str) -> &str {
 }
 
 /// Zellij's default names for unnamed tabs ("Tab #1", …) — the only names
-/// auto-grouping is allowed to overwrite (manual names always win).
+/// auto-grouping is allowed to overwrite (manual names always win). Zellij's
+/// placeholder pane title ("Pane #1") counts too: a tab auto-named after a pane
+/// that had no title yet kept it once another plugin instance, which does not
+/// know the tab was auto-named, became the visible one.
 fn is_default_tab_name(name: &str) -> bool {
-    name.strip_prefix("Tab #")
+    is_placeholder(name, "Tab #") || is_placeholder(name, "Pane #")
+}
+
+fn parse_auto_named(text: &str) -> BTreeMap<usize, String> {
+    text.lines()
+        .filter_map(|l| l.split_once('\t'))
+        .filter_map(|(id, name)| Some((id.parse().ok()?, name.to_string())))
+        .collect()
+}
+
+fn format_auto_named(map: &BTreeMap<usize, String>) -> String {
+    map.iter().map(|(id, name)| format!("{}\t{}\n", id, name)).collect()
+}
+
+fn is_placeholder(name: &str, prefix: &str) -> bool {
+    name.strip_prefix(prefix)
         .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
 }
 
@@ -737,6 +760,10 @@ struct State {
     tab_panes: BTreeMap<usize, Vec<(u32, String, bool)>>,
     /// panes whose command exited and that Zellij holds (local change), with the exit code
     pane_exited: BTreeMap<u32, Option<i32>>,
+    /// panes whose claude-zellij wrapper waits in its exit menu (local change):
+    /// Claude is gone but the pane's process is not, so Zellij holds nothing —
+    /// the wrapper says it itself (`ended` / `resumed`)
+    pane_ended: BTreeSet<u32>,
     /// panes with Zellij's pending bell (local change)
     pane_bell: BTreeSet<u32>,
     /// last non-empty title of each pane (local change), shown for an exited one
@@ -749,6 +776,11 @@ struct State {
     /// favorite panes, in the order they were added (local change): listed on
     /// top of the tree and kept there when the list scrolls
     favorites: Vec<String>,
+    /// избранные панели, отмеченные для общего переноса; живут, пока колонка держит клавиатуру
+    marked: BTreeSet<u32>,
+    /// строка, от которой тянется диапазон, и отметки, сделанные до неё
+    mark_anchor: Option<u32>,
+    mark_base: BTreeSet<u32>,
     /// порядок панелей внутри вкладок (ключи как у избранного): Shift+↑/↓ на строке панели
     pane_order: Vec<String>,
     /// claude-zellij marker of each pane (local change), from its command; kept
@@ -994,6 +1026,39 @@ enum RenameTarget {
     Tab(usize),
 }
 
+/// A plugin event off the wire (local change). Zellij sends a typed character as
+/// its full code point, but zellij-utils 0.44 keeps only the low byte of it:
+/// `а` (U+0430) arrived as `0` and collapsed the bar, `ъ` as `J` moved a row.
+fn decode_event(protobuf_event: zellij_tile::shim::plugin_api::event::ProtobufEvent) -> Option<Event> {
+    use zellij_tile::shim::plugin_api::event::ProtobufEventPayload;
+    use zellij_tile::shim::plugin_api::key::ProtobufMainKey;
+    let typed = match &protobuf_event.payload {
+        Some(ProtobufEventPayload::KeyPayload(key)) => match key.main_key {
+            Some(ProtobufMainKey::Char(c)) => u32::try_from(c).ok().and_then(char::from_u32),
+            _ => None,
+        },
+        _ => None,
+    };
+    let mut event = Event::try_from(protobuf_event).ok()?;
+    if let (Event::Key(key), Some(c)) = (&mut event, typed) {
+        key.bare_key = BareKey::Char(c);
+    }
+    Some(event)
+}
+
+/// The Latin letter on the key that types `c` in the Russian layout, case kept;
+/// any other character as it is (local change).
+fn latin_key(c: char) -> char {
+    const RU: &str = "йцукенгшщзфывапролдячсмить";
+    const EN: &str = "qwertyuiopasdfghjklzxcvbnm";
+    let lower = c.to_lowercase().next().unwrap_or(c);
+    match RU.chars().zip(EN.chars()).find(|(ru, _)| *ru == lower) {
+        Some((_, en)) if lower != c => en.to_ascii_uppercase(),
+        Some((_, en)) => en,
+        None => c,
+    }
+}
+
 // The plugin entry points call zellij-tile's wasm host imports, which don't exist
 // on the host target — gate them out of `cargo test` so the pure logic can be tested.
 // zellij-tile's register_plugin!, except that an event this zellij-tile can't
@@ -1030,7 +1095,7 @@ mod entry {
         STATE.with(|state| {
             let Ok(protobuf_bytes) = zellij_tile::shim::object_from_stdin::<Vec<u8>>() else { return false };
             let Ok(protobuf_event) = ProtobufEvent::decode(protobuf_bytes.as_slice()) else { return false };
-            let Ok(event) = Event::try_from(protobuf_event) else { return false };
+            let Some(event) = super::decode_event(protobuf_event) else { return false };
             state.borrow_mut().update(event)
         })
     }
@@ -1254,6 +1319,7 @@ impl State {
             self.load_unread();
             self.load_titles();
             self.load_favorites();
+            self.load_auto_named();
             self.load_pane_order();
             self.load_worktrees();
             self.check_server();
@@ -1684,6 +1750,7 @@ impl State {
         let kept: Vec<String> =
             self.favorites.iter().filter(|k| **k != key && self.favorite_pane(k) != Some(id)).cloned().collect();
         self.favorites = kept;
+        self.marked.remove(&id);
         if self.favorites.len() == before {
             self.favorites.push(key);
         }
@@ -1714,29 +1781,149 @@ impl State {
         }
     }
 
-    /// Swap favorite `id` with the favorite listed above/below it (persisted),
-    /// so the most important ones can go to the top; the selection follows.
-    fn move_favorite(&mut self, rows: &[Row], id: u32, delta: isize) -> bool {
-        let shown: Vec<u32> = rows
-            .iter()
+    /// Panes of the favorite rows, top to bottom.
+    fn favorite_ids(rows: &[Row]) -> Vec<u32> {
+        rows.iter()
             .filter_map(|r| match r {
                 Row::Pane { id, fav: true, .. } => Some(*id),
                 _ => None,
             })
-            .collect();
-        let Some(i) = shown.iter().position(|p| *p == id) else { return false };
-        let j = i as isize + delta;
-        if j < 0 || j as usize >= shown.len() {
+            .collect()
+    }
+
+    /// Move favorite `id` one place up/down (persisted), so the most important
+    /// ones can go to the top; the selection follows.
+    fn move_favorite(&mut self, rows: &[Row], id: u32, delta: isize) -> bool {
+        if !self.shift_favorites(rows, &BTreeSet::from([id]), delta) {
             return false;
         }
-        let key_at = |s: &Self, p: u32| s.favorites.iter().position(|k| s.favorite_pane(k) == Some(p));
-        let (Some(a), Some(b)) = (key_at(self, id), key_at(self, shown[j as usize])) else { return false };
-        self.favorites.swap(a, b);
-        self.save_favorites();
+        self.select_favorite(id);
+        true
+    }
+
+    /// Все отмеченные — на строку вверх/вниз; разрозненные сохраняют промежутки,
+    /// пока не упрутся в край. Выделение остаётся на своей панели.
+    fn move_marked(&mut self, rows: &[Row], delta: isize) -> bool {
+        let under = match rows.get(self.selected) {
+            Some(Row::Pane { id, fav: true, .. }) => Some(*id),
+            _ => None,
+        };
+        let marked = self.marked.clone();
+        if !self.shift_favorites(rows, &marked, delta) {
+            return false;
+        }
+        if let Some(id) = under {
+            self.select_favorite(id);
+        }
+        true
+    }
+
+    fn select_favorite(&mut self, id: u32) {
         if let Some(idx) = self.build_rows().iter().position(|r| matches!(r, Row::Pane { id: p, fav: true, .. } if *p == id)) {
             self.selected = idx;
         }
+    }
+
+    /// Shift the favorites in `ids` by one among the listed ones. Keys of panes
+    /// that aren't listed keep their places.
+    fn shift_favorites(&mut self, rows: &[Row], ids: &BTreeSet<u32>, delta: isize) -> bool {
+        let shown = Self::favorite_ids(rows);
+        let mut order = shown.clone();
+        if delta < 0 {
+            for i in 1..order.len() {
+                if ids.contains(&order[i]) && !ids.contains(&order[i - 1]) {
+                    order.swap(i - 1, i);
+                }
+            }
+        } else {
+            for i in (0..order.len().saturating_sub(1)).rev() {
+                if ids.contains(&order[i]) && !ids.contains(&order[i + 1]) {
+                    order.swap(i, i + 1);
+                }
+            }
+        }
+        if order == shown {
+            return false;
+        }
+        let slot = |p: &u32| self.favorites.iter().position(|k| self.favorite_pane(k) == Some(*p));
+        let slots: Vec<usize> = shown.iter().filter_map(slot).collect();
+        let keys: Vec<String> = order.iter().filter_map(slot).map(|i| self.favorites[i].clone()).collect();
+        if slots.len() != shown.len() || keys.len() != shown.len() {
+            return false;
+        }
+        for (i, key) in slots.into_iter().zip(keys) {
+            self.favorites[i] = key;
+        }
+        self.save_favorites();
         true
+    }
+
+    /// Отметить строку избранного или снять отметку (как Ctrl+клик).
+    fn toggle_mark(&mut self, rows: &[Row], idx: usize) -> bool {
+        let Some(Row::Pane { id, fav: true, .. }) = rows.get(idx) else { return false };
+        if !self.marked.remove(id) {
+            self.marked.insert(*id);
+        }
+        self.mark_anchor = Some(*id);
+        self.mark_base = self.marked.clone();
+        self.selected = idx;
+        true
+    }
+
+    /// Отметить всё от начала диапазона до строки `idx` (как Shift+клик).
+    fn mark_range(&mut self, rows: &[Row], idx: usize) -> bool {
+        let Some(Row::Pane { id, fav: true, .. }) = rows.get(idx) else { return false };
+        let ids = Self::favorite_ids(rows);
+        let anchor = match self.mark_anchor.filter(|a| ids.contains(a)) {
+            Some(a) => a,
+            None => {
+                let a = match rows.get(self.selected) {
+                    Some(Row::Pane { id, fav: true, .. }) => *id,
+                    _ => *id,
+                };
+                self.mark_anchor = Some(a);
+                self.mark_base = self.marked.clone();
+                a
+            }
+        };
+        let (Some(a), Some(b)) = (ids.iter().position(|p| *p == anchor), ids.iter().position(|p| p == id)) else {
+            return false;
+        };
+        self.marked = self.mark_base.clone();
+        self.marked.extend(&ids[a.min(b)..=a.max(b)]);
+        self.selected = idx;
+        true
+    }
+
+    /// Ctrl+↑/↓: шаг по избранному с отметкой диапазона.
+    fn extend_marks(&mut self, rows: &[Row], down: bool) -> bool {
+        if !matches!(rows.get(self.selected), Some(Row::Pane { fav: true, .. })) {
+            return false;
+        }
+        let is_fav = |r: &Row| matches!(r, Row::Pane { fav: true, .. });
+        let next = if down {
+            rows.iter().enumerate().skip(self.selected + 1).find(|(_, r)| is_fav(r)).map(|(i, _)| i)
+        } else {
+            rows[..self.selected].iter().rposition(is_fav)
+        };
+        self.mark_range(rows, next.unwrap_or(self.selected))
+    }
+
+    fn clear_marks(&mut self) {
+        self.marked.clear();
+        self.mark_base.clear();
+        self.mark_anchor = None;
+    }
+
+    /// Клик по левому полю строки избранного: отметка (левый) или диапазон
+    /// (правый) вместо Ctrl/Shift+клика — их Zellij и терминал плагину не отдают.
+    fn mark_click(&mut self, rows: &[Row], idx: usize, range: bool) -> bool {
+        let done = if range { self.mark_range(rows, idx) } else { self.toggle_mark(rows, idx) };
+        // дальше Shift+↑/↓ должны прийти в колонку
+        if done && !self.keys_on {
+            self.keys_on_here(self.my_tab);
+        }
+        done
     }
 
     /// Панели вкладки в порядке колонки: сначала по сохранённому порядку,
@@ -1799,6 +1986,19 @@ impl State {
         let Some(s) = &self.session else { return };
         if let Ok(text) = std::fs::read_to_string(format!("{}{}", PANE_ORDER_FILE_PREFIX, s)) {
             self.pane_order = text.lines().filter(|l| !l.is_empty()).map(str::to_string).collect();
+        }
+    }
+
+    fn load_auto_named(&mut self) {
+        let Some(s) = &self.session else { return };
+        if let Ok(text) = std::fs::read_to_string(format!("{}{}", AUTO_NAMED_FILE_PREFIX, s)) {
+            self.auto_named = parse_auto_named(&text);
+        }
+    }
+
+    fn save_auto_named(&self) {
+        if let Some(s) = &self.session {
+            let _ = std::fs::write(format!("{}{}", AUTO_NAMED_FILE_PREFIX, s), format_auto_named(&self.auto_named));
         }
     }
 
@@ -1874,7 +2074,17 @@ impl State {
             // focused is set only for the active tab's focused pane there
             return rows.iter().position(|r| matches!(r, Row::Pane { focused: true, .. }));
         }
-        let tab = rows.iter().position(|r| matches!(r, Row::Tab { active: true, .. }))?;
+        let Some(tab) = rows.iter().position(|r| matches!(r, Row::Tab { active: true, .. })) else {
+            // the current tab is inside a folded group (local change): the
+            // group's header stands for it, so the bar scrolls to it instead of
+            // staying where it was
+            let position = self.tabs.iter().find(|t| t.active)?.position;
+            let path = self.tab_group_paths().remove(&position)?;
+            return rows.iter().position(|r| {
+                matches!(r, Row::Group { name, collapsed: true, .. }
+                    if *name == path || path.starts_with(&format!("{}/", name)))
+            });
+        };
         if matches!(rows[tab], Row::Tab { position, .. } if Some(position) == self.pin_tab) {
             return Some(tab);
         }
@@ -1926,7 +2136,7 @@ impl State {
             let mut unknown = false;
             let mut live = false;
             for (id, _, _) in panes.into_iter().flatten() {
-                if self.pane_exited.contains_key(id) {
+                if self.paused(*id) {
                     continue;
                 }
                 live = true;
@@ -2021,11 +2231,33 @@ impl State {
         format!("{}{} ", glyph, self.background_slot(bg))
     }
 
+    /// No Claude running in the pane: exited or held by Zellij, or the wrapper
+    /// sits in its exit menu.
+    fn paused(&self, id: u32) -> bool {
+        self.pane_exited.contains_key(&id) || self.pane_ended.contains(&id)
+    }
+
+    /// `ended` / `resumed` from the wrapper. True if anything changed.
+    fn set_pane_ended(&mut self, id: u32, ended: bool) -> bool {
+        let changed = if ended { self.pane_ended.insert(id) } else { self.pane_ended.remove(&id) };
+        if ended {
+            // nothing left to answer, even if the SessionEnd signal never came
+            self.pane_attention.remove(&id);
+            // Claude cleared the title on its way out: show the last one
+            let last = self.last_titles.get(&id).cloned();
+            let slot = self.tab_panes.values_mut().flatten().find(|p| p.0 == id && p.1.is_empty());
+            if let (Some(slot), Some(last)) = (slot, last) {
+                slot.1 = last;
+            }
+        }
+        changed
+    }
+
     /// Whether every pane of the tab exited (local change): the tab is paused.
     fn tab_exited(&self, position: usize) -> bool {
         self.tab_panes
             .get(&position)
-            .is_some_and(|ps| !ps.is_empty() && ps.iter().all(|p| self.pane_exited.contains_key(&p.0)))
+            .is_some_and(|ps| !ps.is_empty() && ps.iter().all(|p| self.paused(p.0)))
     }
 
     /// Background work of a tab row: the sum over its panes.
@@ -2094,7 +2326,7 @@ impl State {
             0 => {
                 let Some(info) = get_pane_info(PaneId::Terminal(id)) else { return false };
                 let (raw, bell) = split_bell(&info.title);
-                let title = pane_title(&mut self.last_titles, &mut self.titles_dirty, id, raw, info.terminal_command.as_deref(), info.exited || info.is_held);
+                let title = pane_title(&mut self.last_titles, &mut self.titles_dirty, id, raw, info.terminal_command.as_deref(), info.exited || info.is_held || self.pane_ended.contains(&id));
                 let bell_changed = if bell { self.pane_bell.insert(id) } else { self.pane_bell.remove(&id) };
                 let exited = (info.exited || info.is_held).then_some(info.exit_status);
                 let old = match exited { Some(code) => self.pane_exited.insert(id, code), None => self.pane_exited.remove(&id) };
@@ -2214,6 +2446,7 @@ impl State {
         if self.layout_pending {
             return;
         }
+        let before = self.auto_named.clone();
         let mut renames = Vec::new();
         for t in &self.tabs {
             let Some(panes) = self.tab_panes.get(&t.position) else { continue };
@@ -2240,6 +2473,9 @@ impl State {
         for (tab_id, want, marker) in renames {
             rename_tab_with_id(tab_id as u64, format!("{}{}", marker, want));
             self.auto_named.insert(tab_id, want);
+        }
+        if self.auto_named != before {
+            self.save_auto_named();
         }
     }
 
@@ -2530,6 +2766,7 @@ impl State {
         let b = self.pane_background.remove(&id).is_some();
         let c = self.pane_unread.remove(&id);
         self.pane_exited.remove(&id);
+        self.pane_ended.remove(&id);
         self.pane_marker.remove(&id);
         self.polled_cwds.remove(&id);
         self.running_marker.remove(&id);
@@ -2616,6 +2853,9 @@ impl State {
         let rows = self.build_rows();
         // in the sections on top only a favorite moves, among the favorites
         if self.selected < self.fav_rows_n.get() {
+            if Self::favorite_ids(&rows).iter().any(|p| self.marked.contains(p)) {
+                return self.move_marked(&rows, delta);
+            }
             return match rows.get(self.selected) {
                 Some(Row::Pane { id, fav: true, .. }) => self.move_favorite(&rows, *id, delta),
                 _ => false,
@@ -3002,6 +3242,7 @@ impl State {
     fn keys_off(&mut self, restore_focus: bool) {
         vlog!("keys_off my_id={} my_tab={:?} restore={}", self.my_id, self.my_tab, restore_focus);
         self.keys_on = false;
+        self.clear_marks();
         self.focus_on_show = false;
         self.keys_focus_seen = false;
         self.expanding = None;
@@ -3030,6 +3271,12 @@ impl State {
         if self.renaming.is_some() {
             return self.handle_rename_key(key);
         }
+        // commands sit on the same physical keys in the Russian layout (local
+        // change); a rename, above, takes the text as typed
+        let mut key = key;
+        if let BareKey::Char(c) = key.bare_key {
+            key.bare_key = BareKey::Char(latin_key(c));
+        }
         let len = self.build_rows().len();
         if len == 0 {
             return false;
@@ -3037,7 +3284,18 @@ impl State {
         let shift = key.key_modifiers.contains(&KeyModifier::Shift);
         if self.keys_on {
             let rows = self.build_rows();
+            let ctrl = key.key_modifiers.contains(&KeyModifier::Ctrl);
             match key.bare_key {
+                BareKey::Esc if !self.marked.is_empty() => {
+                    self.clear_marks();
+                    return true;
+                }
+                BareKey::Down | BareKey::Up if ctrl => {
+                    return self.extend_marks(&rows, key.bare_key == BareKey::Down);
+                }
+                BareKey::Char(' ') if matches!(rows.get(self.selected), Some(Row::Pane { fav: true, .. })) => {
+                    return self.toggle_mark(&rows, self.selected);
+                }
                 // Esc: cancel browsing — back to the tab where keyboard mode started
                 BareKey::Esc => {
                     match self.keys_origin {
@@ -3070,6 +3328,7 @@ impl State {
                 }
                 BareKey::Char('j') | BareKey::Down | BareKey::Char('k') | BareKey::Up if !shift => {
                     let down = matches!(key.bare_key, BareKey::Char('j') | BareKey::Down);
+                    self.mark_anchor = None;
                     self.selected = Self::step(&rows, self.selected, down);
                     self.browse_row(&rows, self.selected);
                     return true;
@@ -3095,18 +3354,16 @@ impl State {
                 let sel = self.selected;
                 self.activate(sel)
             }
-            // tree keys (local change), as in a file tree; р/д: the same keys on
-            // the Russian layout
-            BareKey::Left | BareKey::Char('h') | BareKey::Char('р') => self.tree_left(),
-            BareKey::Right | BareKey::Char('l') | BareKey::Char('д') => self.tree_right(),
-            // Russian layout sends the letter on the same key
+            // tree keys (local change), as in a file tree
+            BareKey::Left | BareKey::Char('h') => self.tree_left(),
+            BareKey::Right | BareKey::Char('l') => self.tree_right(),
             // width keys are the same on both keyboard layouts
             BareKey::Char('-') => self.change_width(false),
             BareKey::Char('=') | BareKey::Char('+') => self.change_width(true),
             BareKey::Char('0') => self.toggle_collapse(),
-            BareKey::Char('m') | BareKey::Char('ь') => self.start_move(),
-            BareKey::Char('f') | BareKey::Char('а') => self.toggle_favorite(self.selected),
-            BareKey::Char('v') | BareKey::Char('м') => {
+            BareKey::Char('m') => self.start_move(),
+            BareKey::Char('f') => self.toggle_favorite(self.selected),
+            BareKey::Char('v') => {
                 self.toggle_view();
                 true
             }
@@ -3343,6 +3600,7 @@ impl State {
                 "←→ fold  ⇧↑↓ reorder",
                 "r rename  m to session",
                 "f favorite",
+                "Space/^↑↓ mark",
                 "v by state  -= width",
                 "Esc exit",
             ]
@@ -3708,14 +3966,22 @@ impl State {
             Some((key, _)) => self.hit_keys(&rows).position(|k| k == key),
             None => self.row_at(r, rows.len()),
         };
+        // левое поле строки избранного, перед ▸/▾
+        let margin = |idx: usize, col: usize| {
+            cols >= COMPACT_COLS && col <= LEFT_PAD + 1 && matches!(rows[idx], Row::Pane { fav: true, .. })
+        };
         match mouse {
-            Mouse::RightClick(row, _) => match index(row) {
+            Mouse::RightClick(row, col) => match index(row) {
+                Some(idx) if margin(idx, col) => self.mark_click(&rows, idx, true),
                 Some(idx) => self.toggle_favorite(idx),
                 None => false,
             },
             Mouse::LeftClick(row, col) => {
                 let Some(idx) = index(row) else { return false };
                 self.click_anchor = None;
+                if margin(idx, col) {
+                    return self.mark_click(&rows, idx, false);
+                }
                 if let Row::Group { name, depth, .. } = &rows[idx] {
                     vlog!("group click my_id={} my_tab={:?} row={} col={} group={} keys_on={}", self.my_id, self.my_tab, idx, col, name, self.keys_on);
                     let depth = *depth;
@@ -4048,7 +4314,7 @@ impl State {
                         .map(|p| {
                             let (raw, bell) = split_bell(&p.title);
                             if bell { self.pane_bell.insert(p.id); } else { self.pane_bell.remove(&p.id); }
-                            let t = pane_title(&mut self.last_titles, &mut self.titles_dirty, p.id, raw, p.terminal_command.as_deref(), p.exited || p.is_held);
+                            let t = pane_title(&mut self.last_titles, &mut self.titles_dirty, p.id, raw, p.terminal_command.as_deref(), p.exited || p.is_held || self.pane_ended.contains(&p.id));
                             (p.id, t, p.is_focused)
                         })
                         .collect();
@@ -4285,6 +4551,7 @@ impl State {
                     self.load_unread();
                     self.load_titles();
                     self.load_favorites();
+                    self.load_auto_named();
                     self.load_pane_order();
                     self.mark_focused_read();
                 }
@@ -4482,6 +4749,19 @@ impl State {
                         }
                         // hidden: keep the state, draw nothing
                         return self.set_pane_background(pane_id, payload) && !self.hidden;
+                    }
+                    if parts[0] == "ended" || parts[0] == "resumed" {
+                        let keep = (!self.hidden).then(|| self.selected_key());
+                        let changed = self.set_pane_ended(pane_id, parts[0] == "ended");
+                        if let (true, Some(keep)) = (changed, keep) {
+                            self.reselect(keep);
+                        }
+                        return changed && !self.hidden;
+                    }
+                    // a session that works is not ended, whatever was missed (not
+                    // `completed`: a reload replays it for a finished one)
+                    if parts[0] == "working" || parts[0] == "waiting" {
+                        self.pane_ended.remove(&pane_id);
                     }
                     if parts[0] == "clear-working" {
                         self.pane_background.remove(&pane_id);
@@ -4925,8 +5205,8 @@ impl State {
                     Row::Tab { position, attention: None, .. } if self.tab_has_bell(*position) && !self.tab_exited(*position) => BELL_GLYPH.to_string(),
                     Row::Tab { attention: Some(a), unread, .. } => self.icon(Some(*a), *unread),
                     Row::Tab { active, .. } => (if *active { "●" } else { "·" }).to_string(),
-                    Row::Pane { id, attention: None, .. } if self.pane_bell.contains(id) && !self.pane_exited.contains_key(id) => format!(" {} ", BELL_GLYPH),
-                    Row::Pane { id, .. } if self.pane_exited.contains_key(id) => format!(" \u{1b}[2m{}\u{1b}[22m ", self.exited_icon),
+                    Row::Pane { id, attention: None, .. } if self.pane_bell.contains(id) && !self.paused(*id) => format!(" {} ", BELL_GLYPH),
+                    Row::Pane { id, .. } if self.paused(*id) => format!(" \u{1b}[2m{}\u{1b}[22m ", self.exited_icon),
                     Row::Pane { attention, unread, .. } => format!(" {}", self.icon_slot(*attention, *unread)),
                     Row::Worktree { .. } => "○".to_string(),
                 };
@@ -4936,7 +5216,7 @@ impl State {
                     Row::Pane { title, .. } => strip_claude_glyph(title).to_string(),
                     Row::Worktree { label, .. } => label.clone(),
                 };
-                let name = if matches!(row, Row::Pane { id, .. } if self.pane_exited.contains_key(id)) {
+                let name = if matches!(row, Row::Pane { id, .. } if self.paused(*id)) {
                     format!("\u{1b}[2m{}\u{1b}[22m", name)
                 } else {
                     name
@@ -5007,20 +5287,20 @@ impl State {
                     Row::Pane { id, title, depth, focused, last, flat, fav, fav_fold, attention, unread } => {
                         let indent = "  ".repeat(*depth);
                         let branch = if *last { "└" } else { "├" };
-                        let icon = match self.pane_exited.get(id) {
-                            None if attention.is_none() && self.pane_bell.contains(id) => self.bell_slot(self.background_of([id])),
+                        let icon = match self.paused(*id) {
+                            false if attention.is_none() && self.pane_bell.contains(id) => self.bell_slot(self.background_of([id])),
                             // paused in the state column, where its ✓ was
-                            Some(_) => format!("\u{1b}[2m{}\u{1b}[22m{} ", self.exited_icon, self.background_slot(self.background_of([id]))),
-                            None => self.state_slot(*attention, *unread, self.background_of([id])),
+                            true => format!("\u{1b}[2m{}\u{1b}[22m{} ", self.exited_icon, self.background_slot(self.background_of([id]))),
+                            false => self.state_slot(*attention, *unread, self.background_of([id])),
                         };
                         let title = strip_claude_glyph(title);
                         // an exited pane Zellij holds: Enter in it runs the command again
-                        let title = match self.pane_exited.get(id) {
+                        let title = match self.paused(*id).then(|| self.pane_exited.get(id).copied().flatten()) {
                             Some(code) => {
                                 // a pause, not an error: Enter in the pane resumes the session;
                                 // only a failed exit keeps its code
                                 let what = match code {
-                                    Some(c) if *c != 0 => format!(" · exit {}", c),
+                                    Some(c) if c != 0 => format!(" · exit {}", c),
                                     _ => String::new(),
                                 };
                                 let title = if title.is_empty() { "closed" } else { title };
@@ -5035,7 +5315,8 @@ impl State {
                             let others = self.pane_tab.get(id).and_then(|t| self.tab_panes.get(t)).map_or(0, |ps| ps.len().saturating_sub(1));
                             let mark = fold_mark_count(*fav_fold, others).replace('•', " ");
                             // no ★: the section's header has it; focus is the ● on the left
-                            format!("  {}{}{}", mark, icon, title)
+                            let lead = if self.marked.contains(id) { "\u{1b}[33m▌\u{1b}[39m " } else { "  " };
+                            format!("{}{}{}{}", lead, mark, icon, title)
                         } else if *flat {
                             let dot = if *focused { "●" } else { " " };
                             format!("  {} {}{}", dot, icon, title)
@@ -5190,6 +5471,10 @@ fn tab_name_from_pane(title: &str) -> String {
         !(c.is_alphanumeric() || c == '~' || c == '/' || c == '.' || c == '…' || c == '_' || c == '-')
     });
     let t = t.strip_prefix("…/").unwrap_or(t).trim();
+    // Zellij's placeholder for a pane with no title yet: not a name to give a tab
+    if is_placeholder(t, "Pane #") {
+        return String::new();
+    }
     // a command line (held pane before a restore, `Waiting to run: …`): its program
     // name — `/home/u/.local/bin/claude-zellij --zellij-marker …` -> `claude-zellij`
     match t.split_once(char::is_whitespace) {
@@ -5621,6 +5906,22 @@ mod tests {
         assert!(!is_default_tab_name("Tab #"));
         assert!(!is_default_tab_name("Tab #1x"));
         assert!(!is_default_tab_name("work:api"));
+        assert!(is_default_tab_name("Pane #1"));
+        assert!(!is_default_tab_name("Pane #"));
+        assert!(!is_default_tab_name("Pane notes"));
+    }
+
+    #[test]
+    fn auto_named_tabs_round_trip_through_the_file() {
+        let map: BTreeMap<usize, String> = [(3, "GoogleDrive".to_string()), (19, "my tab".to_string())].into();
+        assert_eq!(parse_auto_named(&format_auto_named(&map)), map);
+        assert!(parse_auto_named("x\tbad\nnotab\n").is_empty());
+    }
+
+    #[test]
+    fn placeholder_pane_title_does_not_name_a_tab() {
+        assert_eq!(tab_name_from_pane("Pane #1"), "");
+        assert_eq!(tab_name_from_pane("✳ Notes"), "Notes");
     }
 
     #[test]
@@ -5732,6 +6033,136 @@ mod tests {
         assert_eq!((at(&s, 2), at(&s, 3), at(&s, 4)), (Some(2), None, Some(5)));
         s.fav_rows_n.set(0);
         assert_eq!(at(&s, 0), Some(2));
+    }
+
+    #[test]
+    fn a_typed_character_reaches_the_plugin_whole() {
+        use zellij_tile::shim::plugin_api::event::ProtobufEvent;
+        for c in ['f', '0', 'а', 'ъ', 'ё', '✓'] {
+            let sent = Event::Key(KeyWithModifier::new(BareKey::Char(c)));
+            let wire = ProtobufEvent::try_from(sent.clone()).unwrap();
+            assert_eq!(decode_event(wire), Some(sent));
+        }
+    }
+
+    #[test]
+    fn commands_work_in_the_russian_layout() {
+        let cyr = "йцукенгшщзфывапролдячсмить";
+        let lat: String = cyr.chars().map(latin_key).collect();
+        assert_eq!(lat, "qwertyuiopasdfghjklzxcvbnm");
+        assert_eq!((latin_key('О'), latin_key('Л'), latin_key('ъ'), latin_key('-')), ('J', 'K', 'ъ', '-'));
+        let mut s = State {
+            tab_panes: (0..3usize).map(|t| (t, vec![(t as u32 + 1, format!("p{}", t + 1), true)])).collect(),
+            pane_tab: (0..3usize).map(|t| (t as u32 + 1, t)).collect(),
+            tabs: (0..3usize)
+                .map(|t| TabInfo { position: t, tab_id: t, name: format!("t{t}"), active: t == 0, ..Default::default() })
+                .collect(),
+            show_single_pane: true,
+            keys_on: true,
+            my_rows: 40,
+            my_cols: 40,
+            ..Default::default()
+        };
+        let press = |s: &mut State, c: char| s.handle_key(KeyWithModifier::new(BareKey::Char(c)));
+        press(&mut s, 'о'); // j
+        press(&mut s, 'о');
+        assert_eq!(s.selected, 2);
+        press(&mut s, 'л'); // k
+        assert_eq!(s.selected, 1);
+        press(&mut s, 'а'); // f
+        assert_eq!(s.favorites.len(), 1);
+    }
+
+    #[test]
+    fn the_bar_goes_to_the_header_of_the_folded_group_of_the_current_tab() {
+        let tab = |t: usize, name: &str, active| TabInfo { position: t, tab_id: t, name: name.into(), active, ..Default::default() };
+        let mut s = State {
+            tabs: vec![tab(0, "work:a", false), tab(1, "loose", true)],
+            separator: ':',
+            my_rows: 40,
+            my_cols: 40,
+            ..Default::default()
+        };
+        s.collapsed.insert("General".into());
+        let rows = s.build_rows();
+        let i = s.active_row_index().unwrap();
+        assert!(matches!(&rows[i], Row::Group { name, collapsed: true, .. } if name == "General"));
+    }
+
+    #[test]
+    fn marked_favorites_move_together() {
+        let mut s = State {
+            tab_panes: (0..5usize).map(|t| (t, vec![(t as u32 + 1, format!("p{}", t + 1), true)])).collect(),
+            pane_tab: (0..5usize).map(|t| (t as u32 + 1, t)).collect(),
+            tabs: (0..5usize)
+                .map(|t| TabInfo { position: t, tab_id: t, name: format!("t{t}"), active: t == 0, ..Default::default() })
+                .collect(),
+            show_single_pane: true,
+            keys_on: true,
+            my_rows: 40,
+            my_cols: 40,
+            ..Default::default()
+        };
+        // p:99 — ключ исчезнувшей панели, при переносах остаётся на своём месте
+        s.favorites = ["p:1", "p:99", "p:2", "p:3", "p:4", "p:5"].map(String::from).to_vec();
+        let at = |s: &State, id: u32| {
+            s.build_rows().iter().position(|r| matches!(r, Row::Pane { id: p, fav: true, .. } if *p == id)).unwrap()
+        };
+        let order = |s: &State| State::favorite_ids(&s.build_rows());
+        let key = |s: &mut State, bare: BareKey, modifier: Option<KeyModifier>| {
+            let mut key = KeyWithModifier { bare_key: bare, key_modifiers: BTreeSet::new() };
+            key.key_modifiers.extend(modifier);
+            s.handle_key(key)
+        };
+
+        // Space отмечает несмежные строки, Shift+↓ двигает обе с промежутком
+        s.selected = at(&s, 2);
+        key(&mut s, BareKey::Char(' '), None);
+        s.selected = at(&s, 4);
+        key(&mut s, BareKey::Char(' '), None);
+        assert_eq!(s.marked, BTreeSet::from([2, 4]));
+        assert!(key(&mut s, BareKey::Down, Some(KeyModifier::Shift)));
+        assert_eq!(order(&s), [1, 3, 2, 5, 4]);
+        assert_eq!(s.selected, at(&s, 4));
+        assert_eq!(s.favorites[1], "p:99");
+        // нижняя упёрлась в край — верхняя догоняет
+        assert!(key(&mut s, BareKey::Down, Some(KeyModifier::Shift)));
+        assert_eq!(order(&s), [1, 3, 5, 2, 4]);
+        assert!(!key(&mut s, BareKey::Down, Some(KeyModifier::Shift)));
+        assert!(key(&mut s, BareKey::Up, Some(KeyModifier::Shift)));
+        assert_eq!(order(&s), [1, 3, 2, 4, 5]);
+
+        // Esc снимает отметки, но клавиатуру не отдаёт
+        key(&mut s, BareKey::Esc, None);
+        assert!(s.marked.is_empty() && s.keys_on);
+
+        // Ctrl+↓ тянет диапазон, Ctrl+↑ его сокращает
+        s.selected = at(&s, 3);
+        key(&mut s, BareKey::Down, Some(KeyModifier::Ctrl));
+        key(&mut s, BareKey::Down, Some(KeyModifier::Ctrl));
+        assert_eq!(s.marked, BTreeSet::from([3, 2, 4]));
+        key(&mut s, BareKey::Up, Some(KeyModifier::Ctrl));
+        assert_eq!(s.marked, BTreeSet::from([3, 2]));
+        assert!(key(&mut s, BareKey::Up, Some(KeyModifier::Shift)));
+        assert_eq!(order(&s), [3, 2, 1, 4, 5]);
+
+        // мышь: левый клик по полю отмечает, правый — диапазон от него
+        s.clear_marks();
+        let line = |s: &State, id: u32| {
+            let rows = s.build_rows();
+            let idx = at(s, id);
+            (0..40).find(|l| s.row_at(*l, rows.len()) == Some(idx)).unwrap()
+        };
+        let l = line(&s, 2);
+        s.mouse_at(Mouse::LeftClick(l, 1), None);
+        let l = line(&s, 4);
+        s.mouse_at(Mouse::RightClick(l, 0), None);
+        assert_eq!(s.marked, BTreeSet::from([2, 1, 4]));
+        assert_eq!(s.favorites.len(), 6);
+        // правый клик мимо поля по-прежнему убирает из избранного и отметку с ним
+        s.mouse_at(Mouse::RightClick(l, 10), None);
+        assert_eq!(s.marked, BTreeSet::from([2, 1]));
+        assert_eq!(order(&s), [3, 2, 1, 5]);
     }
 
     #[test]
@@ -5950,6 +6381,40 @@ mod tests {
         s.tab_panes.get_mut(&1).unwrap().push((5, "exited".into(), false));
         s.pane_attention.insert(3, Attention::Completed);
         assert_eq!(s.status_counts(), [1, 1, 1, 3, 1, 3, 3]);
+    }
+
+    #[test]
+    fn a_pane_in_the_wrappers_exit_menu_is_paused() {
+        let mut s = summary_fixture();
+        s.favorites = vec!["p:6".into()];
+        s.pane_tab.insert(6, 4);
+        s.tab_panes.get_mut(&4).unwrap()[0].1 = String::new();
+        s.last_titles.insert(6, "demo-shop".into());
+        let signal = |s: &mut State, what: &str| {
+            s.pipe_inner(PipeMessage {
+                source: PipeSource::Cli("test".into()),
+                name: format!("zellij-vtabs::{}::6", what),
+                payload: None,
+                args: BTreeMap::new(),
+                is_private: false,
+            });
+        };
+        let frame = |s: &mut State| strip_ansi(&s.draw_frame(40, 80, None));
+        signal(&mut s, "ended");
+        assert!(s.paused(6) && s.tab_exited(4));
+        let row = frame(&mut s).lines().find(|l| l.contains("demo-shop")).map(str::to_string).expect("favorite row");
+        assert!(row.contains('⊘'), "{row}");
+        assert_eq!(s.status_counts()[4], 2);
+        // a replayed `completed` does not revive it, the wrapper or a working session does
+        // (a state signal also marks the tab, a host call the fixture cannot make)
+        s.pane_tab.remove(&6);
+        signal(&mut s, "completed");
+        assert!(s.paused(6));
+        signal(&mut s, "resumed");
+        assert!(!s.paused(6));
+        signal(&mut s, "ended");
+        signal(&mut s, "working");
+        assert!(!s.paused(6));
     }
 
     #[test]

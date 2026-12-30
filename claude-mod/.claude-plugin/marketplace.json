@@ -1,0 +1,12 @@
+{
+  "name": "vtabs-interrupt",
+  "description": "Local companion mod of zellij-vtabs.",
+  "owner": { "name": "likemusic" },
+  "plugins": [
+    {
+      "name": "vtabs-interrupt",
+      "source": "./",
+      "description": "Stops the zellij-vtabs spinner when a turn is interrupted."
+    }
+  ]
+}

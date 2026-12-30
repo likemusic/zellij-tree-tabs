@@ -1,0 +1,5 @@
+{
+  "name": "vtabs-interrupt",
+  "version": "0.1.0",
+  "description": "Stops the zellij-vtabs spinner when a turn is interrupted: Claude Code runs no Stop hook then."
+}
